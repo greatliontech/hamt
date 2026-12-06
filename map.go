@@ -1,30 +1,36 @@
 package hamt
 
-import "math/bits"
+import (
+	"hash/maphash"
+	"math/bits"
+)
 
 const (
 	fragmentBits = 5
 	fragmentMask = 1<<fragmentBits - 1
 )
 
-// Map is an immutable hash map.
-type Map[K, V any] struct {
+// Map is an immutable hash map implemented as a 32-way CHAMP trie.
+// The zero value of Map is an empty map keyed by language equality (==).
+type Map[K comparable, V any] struct {
 	root   *node[K, V]
 	size   int
 	hasher Hasher[K]
 }
 
 // New returns an empty immutable map keyed by language equality: keys are
-// compared with == and hashed by a function seeded once per process. Use
-// NewWithHasher to define a custom key identity or to key by a
-// non-comparable type.
+// compared with == and hashed by a function seeded once per process.
+// The zero value of Map[K, V] behaves identically.
 func New[K comparable, V any]() Map[K, V] {
-	return Map[K, V]{hasher: defaultHasher[K]{}}
+	return Map[K, V]{}
 }
 
-// NewWithHasher returns an empty immutable map whose key identity is
-// defined by hasher.
-func NewWithHasher[K, V any](hasher Hasher[K]) Map[K, V] {
+// NewWithHasher returns an empty immutable map whose key identity is defined
+// by hasher. It panics if hasher is nil.
+func NewWithHasher[K comparable, V any](hasher Hasher[K]) Map[K, V] {
+	if hasher == nil {
+		panic("hamt: nil Hasher")
+	}
 	return Map[K, V]{hasher: hasher}
 }
 
@@ -39,14 +45,20 @@ func (m Map[K, V]) Get(key K) (V, bool) {
 	if m.root == nil {
 		return zero, false
 	}
-	m.mustHasher()
-	return m.root.get(key, m.hasher.Hash(key), 0, m.hasher)
+	if m.hasher == nil {
+		return m.root.getDefault(key, maphash.Comparable(defaultSeed, key))
+	}
+	return m.root.getCustom(key, m.hasher.Hash(key), m.hasher)
 }
 
 // Set returns a map with key associated with value.
 func (m Map[K, V]) Set(key K, value V) Map[K, V] {
-	m.mustHasher()
-	hash := m.hasher.Hash(key)
+	var hash uint64
+	if m.hasher == nil {
+		hash = maphash.Comparable(defaultSeed, key)
+	} else {
+		hash = m.hasher.Hash(key)
+	}
 	e := entry[K, V]{key: key, value: value}
 	if m.root == nil {
 		return Map[K, V]{root: newSingleNode(e, hash, 0), size: 1, hasher: m.hasher}
@@ -64,12 +76,21 @@ func (m Map[K, V]) Delete(key K) Map[K, V] {
 	if m.root == nil {
 		return m
 	}
-	m.mustHasher()
-	root, removed := m.root.delete(key, m.hasher.Hash(key), 0, m.hasher)
-	if !removed {
-		return m
+	var hash uint64
+	if m.hasher == nil {
+		hash = maphash.Comparable(defaultSeed, key)
+	} else {
+		hash = m.hasher.Hash(key)
 	}
-	return Map[K, V]{root: root, size: m.size - 1, hasher: m.hasher}
+	root, _, state := m.root.delete(key, hash, 0, m.hasher)
+	switch state {
+	case delUnchanged:
+		return m
+	case delEmpty:
+		return Map[K, V]{hasher: m.hasher}
+	default:
+		return Map[K, V]{root: root, size: m.size - 1, hasher: m.hasher}
+	}
 }
 
 // Range calls fn for each key/value pair until fn returns false or iteration
@@ -81,76 +102,83 @@ func (m Map[K, V]) Range(fn func(K, V) bool) {
 	m.root.each(fn)
 }
 
-func (m Map[K, V]) mustHasher() {
-	if m.hasher == nil {
-		panic("hamt: nil Hasher")
+// Builder returns a mutable Builder initialized with m's entries and key
+// identity. Mutations on the returned Builder clone shared nodes from m
+// copy-on-write on first touch and never modify m.
+func (m Map[K, V]) Builder() *Builder[K, V] {
+	return &Builder[K, V]{
+		state: &builderState[K, V]{
+			root:   m.root,
+			size:   m.size,
+			hasher: m.hasher,
+			shared: m.root != nil,
+			valid:  true,
+		},
 	}
 }
 
-// entry deliberately does not store the key's hash: entries-slice copies
-// dominate Set's allocation profile, and the hash is recomputable from the
-// key when a slot conflict forces a split.
-type entry[K, V any] struct {
+type entry[K comparable, V any] struct {
 	key   K
 	value V
 }
 
-type collisionEntry[K, V any] struct {
-	key   K
-	value V
+// node is a 32-way CHAMP branch node when (dataMap | nodeMap) != 0 and a
+// full-64-bit hash-collision leaf when dataMap == 0 && nodeMap == 0
+// (with len(entries) >= 2 and children == nil). Because empty nodes never
+// exist in a map, (dataMap | nodeMap) == 0 uniquely identifies collision nodes
+// with zero extra struct fields, keeping sizeof(node) == 56 B.
+type node[K comparable, V any] struct {
+	dataMap  uint32
+	nodeMap  uint32
+	entries  []entry[K, V]
+	children []*node[K, V]
 }
 
-// node is a branch when collision is nil and a collision node otherwise.
-// A collision node uses none of the branch fields; the collision payload
-// lives behind a pointer so branch nodes, which dominate any map with a
-// reasonable hasher, do not carry storage for it.
-type node[K, V any] struct {
-	dataMap   uint32
-	nodeMap   uint32
-	entries   []entry[K, V]
-	children  []*node[K, V]
-	collision *collisionNode[K, V]
-}
+type deleteState uint8
 
-// collisionNode holds entries whose keys are distinct but whose full 64-bit
-// hashes are identical.
-type collisionNode[K, V any] struct {
-	hash    uint64
-	entries []collisionEntry[K, V]
-}
-
-func newSingleNode[K, V any](e entry[K, V], hash uint64, shift uint) *node[K, V] {
-	bit := bitpos(fragment(hash, shift))
-	return &node[K, V]{dataMap: bit, entries: []entry[K, V]{e}}
-}
-
-func newCollisionNode[K, V any](hash uint64, entries []entry[K, V]) *node[K, V] {
-	collisions := make([]collisionEntry[K, V], len(entries))
-	for i, e := range entries {
-		collisions[i] = collisionEntry[K, V]{key: e.key, value: e.value}
-	}
-	return &node[K, V]{collision: &collisionNode[K, V]{hash: hash, entries: collisions}}
-}
+const (
+	delUnchanged deleteState = iota
+	delUpdated
+	delCollapsed
+	delEmpty
+)
 
 func (n *node[K, V]) isCollision() bool {
-	return n.collision != nil
+	return (n.dataMap | n.nodeMap) == 0
 }
 
-func (n *node[K, V]) get(key K, hash uint64, shift uint, h Hasher[K]) (V, bool) {
+func (n *node[K, V]) getDefault(key K, hash uint64) (V, bool) {
 	var zero V
+	var shift uint
 	for {
-		if c := n.collision; c != nil {
-			if hash != c.hash {
-				return zero, false
-			}
-			for _, e := range c.entries {
-				if h.Equal(e.key, key) {
-					return e.value, true
-				}
+		bit := bitpos(fragment(hash, shift))
+		if n.dataMap&bit != 0 {
+			e := n.entries[index(n.dataMap, bit)]
+			if e.key == key {
+				return e.value, true
 			}
 			return zero, false
 		}
+		if n.nodeMap&bit != 0 {
+			n = n.children[index(n.nodeMap, bit)]
+			shift += fragmentBits
+			continue
+		}
+		if (n.dataMap | n.nodeMap) == 0 {
+			for _, e := range n.entries {
+				if e.key == key {
+					return e.value, true
+				}
+			}
+		}
+		return zero, false
+	}
+}
 
+func (n *node[K, V]) getCustom(key K, hash uint64, h Hasher[K]) (V, bool) {
+	var zero V
+	var shift uint
+	for {
 		bit := bitpos(fragment(hash, shift))
 		if n.dataMap&bit != 0 {
 			e := n.entries[index(n.dataMap, bit)]
@@ -159,24 +187,28 @@ func (n *node[K, V]) get(key K, hash uint64, shift uint, h Hasher[K]) (V, bool) 
 			}
 			return zero, false
 		}
-		if n.nodeMap&bit == 0 {
-			return zero, false
+		if n.nodeMap&bit != 0 {
+			n = n.children[index(n.nodeMap, bit)]
+			shift += fragmentBits
+			continue
 		}
-		n = n.children[index(n.nodeMap, bit)]
-		shift += fragmentBits
+		if (n.dataMap | n.nodeMap) == 0 {
+			for _, e := range n.entries {
+				if h.Equal(e.key, key) {
+					return e.value, true
+				}
+			}
+		}
+		return zero, false
 	}
 }
 
 func (n *node[K, V]) set(e entry[K, V], hash uint64, shift uint, h Hasher[K]) (*node[K, V], bool) {
-	if n.isCollision() {
-		return n.setCollision(e, hash, shift, h)
-	}
-
 	bit := bitpos(fragment(hash, shift))
 	if n.dataMap&bit != 0 {
 		idx := index(n.dataMap, bit)
 		old := n.entries[idx]
-		if h.Equal(old.key, e.key) {
+		if equalKeys(old.key, e.key, h) {
 			return n.cloneWithEntry(idx, e), false
 		}
 
@@ -190,102 +222,127 @@ func (n *node[K, V]) set(e entry[K, V], hash uint64, shift uint, h Hasher[K]) (*
 		return n.cloneWithChild(idx, child), added
 	}
 
+	if (n.dataMap | n.nodeMap) == 0 {
+		return n.setCollision(e, hash, shift, h)
+	}
+
 	return n.cloneWithInsertedEntry(bit, e), true
 }
 
 func (n *node[K, V]) setCollision(e entry[K, V], hash uint64, shift uint, h Hasher[K]) (*node[K, V], bool) {
-	if hash != n.collision.hash {
-		return pushCollision(n, e, hash, shift), true
+	cHash := rehashForSplit(collisionRepresentative(n.entries, h), hash, shift, h)
+	if cHash != hash {
+		return pushCollision(n, cHash, e, hash, shift), true
 	}
 
-	for i, old := range n.collision.entries {
-		if h.Equal(old.key, e.key) {
-			return n.cloneCollisionWithEntry(i, e), false
+	for i, old := range n.entries {
+		if equalKeys(old.key, e.key, h) {
+			return n.cloneWithEntry(i, e), false
 		}
 	}
 
 	return n.cloneCollisionWithInsertedEntry(e), true
 }
 
-// pushCollision resolves an insert whose hash differs from the collision
-// node's hash. The collision node moves down unchanged — shared, since
-// nothing in it changes — along the fragments the two hashes still agree
-// on, and e lands where they diverge. The hashes differ in some bit below
-// 64, so a diverging fragment exists at shift <= 60 and the recursion
-// terminates.
-func pushCollision[K, V any](collision *node[K, V], e entry[K, V], hash uint64, shift uint) *node[K, V] {
-	collisionBit := bitpos(fragment(collision.collision.hash, shift))
-	entryBit := bitpos(fragment(hash, shift))
-	if collisionBit != entryBit {
-		return &node[K, V]{
-			dataMap:  entryBit,
-			nodeMap:  collisionBit,
-			entries:  []entry[K, V]{e},
-			children: []*node[K, V]{collision},
+// collisionRepresentative returns the first self-equal entry in a collision
+// leaf so rehashing recovers the leaf's stable 64-bit hash even if an earlier
+// slot holds an irreflexive key (such as NaN). Only when every entry in the
+// leaf is irreflexive does it fall back to entries[0].
+func collisionRepresentative[K comparable, V any](entries []entry[K, V], h Hasher[K]) entry[K, V] {
+	for _, e := range entries {
+		if equalKeys(e.key, e.key, h) {
+			return e
 		}
 	}
-	child := pushCollision(collision, e, hash, shift+fragmentBits)
-	return &node[K, V]{nodeMap: collisionBit, children: []*node[K, V]{child}}
+	return entries[0]
 }
 
-func (n *node[K, V]) delete(key K, hash uint64, shift uint, h Hasher[K]) (*node[K, V], bool) {
-	if n.isCollision() {
-		return n.deleteCollision(key, hash, h)
+// pushCollision resolves an insert whose hash differs from a collision node's
+// hash. The collision node moves down unchanged — shared, since nothing in it
+// changes — along the fragments the two hashes still agree on, and e lands
+// where they diverge. Because cHash != hash and both agree below shift, a
+// diverging fragment exists at shift <= 60 and recursion terminates.
+func pushCollision[K comparable, V any](collision *node[K, V], cHash uint64, e entry[K, V], hash uint64, shift uint) *node[K, V] {
+	collisionBit := bitpos(fragment(cHash, shift))
+	entryBit := bitpos(fragment(hash, shift))
+	if collisionBit != entryBit {
+		return newEntryAndChildNode(entryBit, e, collisionBit, collision)
 	}
+	child := pushCollision(collision, cHash, e, hash, shift+fragmentBits)
+	return newSingleChildNode(collisionBit, child)
+}
 
+func (n *node[K, V]) delete(key K, hash uint64, shift uint, h Hasher[K]) (*node[K, V], entry[K, V], deleteState) {
+	var zeroEntry entry[K, V]
 	bit := bitpos(fragment(hash, shift))
 	if n.dataMap&bit != 0 {
 		idx := index(n.dataMap, bit)
 		e := n.entries[idx]
-		if !h.Equal(e.key, key) {
-			return n, false
+		if !equalKeys(e.key, key, h) {
+			return n, zeroEntry, delUnchanged
 		}
-		clone := n.cloneWithoutEntrySharedChildren(bit, idx)
-		if clone.isEmpty() {
-			return nil, true
+		if len(n.children) == 0 {
+			if len(n.entries) == 1 {
+				return nil, zeroEntry, delEmpty
+			}
+			if shift > 0 && len(n.entries) == 2 {
+				return nil, n.entries[1-idx], delCollapsed
+			}
 		}
-		return clone, true
+		return n.cloneWithoutEntrySharedChildren(bit, idx), zeroEntry, delUpdated
 	}
 
-	if n.nodeMap&bit == 0 {
-		return n, false
-	}
-
-	idx := index(n.nodeMap, bit)
-	child, removed := n.children[idx].delete(key, hash, shift+fragmentBits, h)
-	if !removed {
-		return n, false
-	}
-
-	if child != nil {
-		if e, ok := child.singleton(); ok {
-			return n.cloneWithChildReplacedByEntry(bit, idx, e), true
+	if n.nodeMap&bit != 0 {
+		idx := index(n.nodeMap, bit)
+		child, lifted, state := n.children[idx].delete(key, hash, shift+fragmentBits, h)
+		switch state {
+		case delUnchanged:
+			return n, zeroEntry, delUnchanged
+		case delUpdated:
+			return n.cloneWithChild(idx, child), zeroEntry, delUpdated
+		case delCollapsed:
+			if shift > 0 && len(n.entries) == 0 && len(n.children) == 1 {
+				return nil, lifted, delCollapsed
+			}
+			return n.cloneWithChildReplacedByEntry(bit, idx, lifted), zeroEntry, delUpdated
+		default:
+			panic("hamt: delete produced empty child")
 		}
-		return n.cloneWithChild(idx, child), true
 	}
-	panic("hamt: delete produced empty child")
+
+	if (n.dataMap | n.nodeMap) == 0 {
+		return n.deleteCollision(key, hash, shift, h)
+	}
+
+	return n, zeroEntry, delUnchanged
 }
 
-func (n *node[K, V]) deleteCollision(key K, hash uint64, h Hasher[K]) (*node[K, V], bool) {
-	c := n.collision
-	if hash != c.hash {
-		return n, false
-	}
-	for i, e := range c.entries {
-		if !h.Equal(e.key, key) {
+func (n *node[K, V]) deleteCollision(key K, hash uint64, shift uint, h Hasher[K]) (*node[K, V], entry[K, V], deleteState) {
+	var zeroEntry entry[K, V]
+	for i, e := range n.entries {
+		if !equalKeys(e.key, key, h) {
 			continue
 		}
-		if len(c.entries) == 1 {
-			return nil, true
+		switch len(n.entries) {
+		case 1:
+			return nil, zeroEntry, delEmpty
+		case 2:
+			survivor := n.entries[1-i]
+			if shift > 0 {
+				return nil, survivor, delCollapsed
+			}
+			return newSingleNode(survivor, hash, 0), zeroEntry, delUpdated
+		default:
+			return n.cloneWithoutEntry(0, i), zeroEntry, delUpdated
 		}
-		return n.cloneCollisionWithoutEntry(i), true
 	}
-	return n, false
+	return n, zeroEntry, delUnchanged
 }
 
 func (n *node[K, V]) each(fn func(K, V) bool) bool {
-	if c := n.collision; c != nil {
-		for _, e := range c.entries {
+	bitmap := n.dataMap | n.nodeMap
+	if bitmap == 0 {
+		for _, e := range n.entries {
 			if !fn(e.key, e.value) {
 				return false
 			}
@@ -294,11 +351,11 @@ func (n *node[K, V]) each(fn func(K, V) bool) bool {
 	}
 
 	// dataMap and nodeMap are disjoint, so each set bit of the union is
-	// exactly one entry or one child, and ascending bit order visits the
-	// slices sequentially.
+	// exactly one entry or one child, and ascending bit order visits both
+	// compact slices sequentially.
 	entryIdx := 0
 	childIdx := 0
-	for bitmap := n.dataMap | n.nodeMap; bitmap != 0; bitmap &= bitmap - 1 {
+	for ; bitmap != 0; bitmap &= bitmap - 1 {
 		bit := bitmap & -bitmap
 		if n.dataMap&bit != 0 {
 			e := n.entries[entryIdx]
@@ -317,125 +374,187 @@ func (n *node[K, V]) each(fn func(K, V) bool) bool {
 	return true
 }
 
-func (n *node[K, V]) singleton() (entry[K, V], bool) {
-	var zero entry[K, V]
-	if c := n.collision; c != nil {
-		if len(c.entries) == 1 {
-			e := c.entries[0]
-			return entry[K, V]{key: e.key, value: e.value}, true
-		}
-		return zero, false
-	}
-	if len(n.entries) == 1 && len(n.children) == 0 {
-		return n.entries[0], true
-	}
-	return zero, false
-}
-
-func (n *node[K, V]) cloneCollisionWithEntry(idx int, e entry[K, V]) *node[K, V] {
-	entries := append([]collisionEntry[K, V](nil), n.collision.entries...)
-	entries[idx] = collisionEntry[K, V]{key: e.key, value: e.value}
-	return &node[K, V]{collision: &collisionNode[K, V]{hash: n.collision.hash, entries: entries}}
-}
-
-func (n *node[K, V]) cloneCollisionWithInsertedEntry(e entry[K, V]) *node[K, V] {
-	old := n.collision.entries
-	entries := make([]collisionEntry[K, V], len(old)+1)
-	copy(entries, old)
-	entries[len(old)] = collisionEntry[K, V]{key: e.key, value: e.value}
-	return &node[K, V]{collision: &collisionNode[K, V]{hash: n.collision.hash, entries: entries}}
-}
-
-func (n *node[K, V]) cloneCollisionWithoutEntry(idx int) *node[K, V] {
-	return &node[K, V]{collision: &collisionNode[K, V]{hash: n.collision.hash, entries: removeCollision(n.collision.entries, idx)}}
-}
-
 func (n *node[K, V]) cloneWithEntry(idx int, e entry[K, V]) *node[K, V] {
-	clone := *n
-	clone.entries = append([]entry[K, V](nil), n.entries...)
+	if len(n.entries) == 1 && len(n.children) == 0 {
+		s := new(struct {
+			n node[K, V]
+			e [1]entry[K, V]
+		})
+		s.e[0] = e
+		s.n.dataMap = n.dataMap
+		s.n.entries = s.e[:1:1]
+		return &s.n
+	}
+	clone := allocNodeWithEntries(n.dataMap, n.nodeMap, n.children, len(n.entries))
+	copy(clone.entries, n.entries)
 	clone.entries[idx] = e
-	return &clone
+	return clone
 }
 
 func (n *node[K, V]) cloneWithInsertedEntry(bit uint32, e entry[K, V]) *node[K, V] {
-	clone := *n
-	clone.dataMap |= bit
-	clone.entries = insertEntryCopy(n.entries, index(n.dataMap, bit), e)
-	return &clone
+	if len(n.entries) == 1 && len(n.children) == 0 {
+		if bit < n.dataMap {
+			return newPairNode(n.dataMap|bit, e, n.entries[0])
+		}
+		return newPairNode(n.dataMap|bit, n.entries[0], e)
+	}
+	idx := index(n.dataMap, bit)
+	clone := allocNodeWithEntries(n.dataMap|bit, n.nodeMap, n.children, len(n.entries)+1)
+	if idx > 0 {
+		copy(clone.entries, n.entries[:idx])
+	}
+	clone.entries[idx] = e
+	if idx < len(n.entries) {
+		copy(clone.entries[idx+1:], n.entries[idx:])
+	}
+	return clone
 }
 
-func (n *node[K, V]) cloneWithEntryReplacedByChild(bit uint32, entryIdx int, child *node[K, V]) *node[K, V] {
-	clone := *n
-	clone.dataMap &^= bit
-	clone.entries = removeEntry(n.entries, entryIdx)
-	clone.nodeMap |= bit
-	clone.children = insertChildCopy(n.children, index(n.nodeMap, bit), child)
-	return &clone
+func (n *node[K, V]) cloneCollisionWithInsertedEntry(e entry[K, V]) *node[K, V] {
+	oldLen := len(n.entries)
+	clone := allocNodeWithEntries[K, V](0, 0, nil, oldLen+1)
+	copy(clone.entries, n.entries)
+	clone.entries[oldLen] = e
+	return clone
 }
 
 func (n *node[K, V]) cloneWithoutEntrySharedChildren(bit uint32, idx int) *node[K, V] {
-	clone := *n
-	clone.dataMap &^= bit
-	clone.entries = removeEntry(n.entries, idx)
-	return &clone
+	return n.cloneWithoutEntry(n.dataMap&^bit, idx)
+}
+
+func (n *node[K, V]) cloneWithoutEntry(newDataMap uint32, idx int) *node[K, V] {
+	if len(n.entries) == 1 {
+		return &node[K, V]{dataMap: newDataMap, nodeMap: n.nodeMap, children: n.children}
+	}
+	clone := allocNodeWithEntries(newDataMap, n.nodeMap, n.children, len(n.entries)-1)
+	if idx > 0 {
+		copy(clone.entries, n.entries[:idx])
+	}
+	if idx+1 < len(n.entries) {
+		copy(clone.entries[idx:], n.entries[idx+1:])
+	}
+	return clone
 }
 
 func (n *node[K, V]) cloneWithChild(idx int, child *node[K, V]) *node[K, V] {
-	clone := *n
-	clone.children = append([]*node[K, V](nil), n.children...)
+	if len(n.children) == 32 {
+		s := new(struct {
+			n node[K, V]
+			c [32]*node[K, V]
+		})
+		s.c = *(*[32]*node[K, V])(n.children)
+		s.c[idx] = child
+		s.n.nodeMap = ^uint32(0)
+		s.n.children = s.c[:32:32]
+		return &s.n
+	}
+	if len(n.children) == 1 {
+		s := new(struct {
+			n node[K, V]
+			c [1]*node[K, V]
+		})
+		s.c[0] = child
+		s.n.dataMap = n.dataMap
+		s.n.nodeMap = n.nodeMap
+		s.n.entries = n.entries
+		s.n.children = s.c[:1:1]
+		return &s.n
+	}
+	clone := allocNodeWithChildren(n.dataMap, n.nodeMap, n.entries, len(n.children))
+	copy(clone.children, n.children)
 	clone.children[idx] = child
-	return &clone
+	return clone
+}
+
+func (n *node[K, V]) cloneWithEntryReplacedByChild(bit uint32, entryIdx int, child *node[K, V]) *node[K, V] {
+	newDataMap := n.dataMap &^ bit
+	newNodeMap := n.nodeMap | bit
+	childIdx := index(n.nodeMap, bit)
+
+	var remEntries []entry[K, V]
+	if len(n.entries) > 1 {
+		remEntries = make([]entry[K, V], len(n.entries)-1)
+		if entryIdx > 0 {
+			copy(remEntries, n.entries[:entryIdx])
+		}
+		if entryIdx+1 < len(n.entries) {
+			copy(remEntries[entryIdx:], n.entries[entryIdx+1:])
+		}
+	}
+
+	clone := allocNodeWithChildren(newDataMap, newNodeMap, remEntries, len(n.children)+1)
+	if childIdx > 0 {
+		copy(clone.children, n.children[:childIdx])
+	}
+	clone.children[childIdx] = child
+	if childIdx < len(n.children) {
+		copy(clone.children[childIdx+1:], n.children[childIdx:])
+	}
+	return clone
 }
 
 func (n *node[K, V]) cloneWithChildReplacedByEntry(bit uint32, childIdx int, e entry[K, V]) *node[K, V] {
-	clone := *n
-	clone.nodeMap &^= bit
-	clone.children = removeChild(n.children, childIdx)
-	clone.dataMap |= bit
-	clone.entries = insertEntryCopy(n.entries, index(n.dataMap, bit), e)
-	return &clone
+	newNodeMap := n.nodeMap &^ bit
+	newDataMap := n.dataMap | bit
+	entryIdx := index(n.dataMap, bit)
+
+	var remChildren []*node[K, V]
+	if len(n.children) > 1 {
+		remChildren = make([]*node[K, V], len(n.children)-1)
+		if childIdx > 0 {
+			copy(remChildren, n.children[:childIdx])
+		}
+		if childIdx+1 < len(n.children) {
+			copy(remChildren[childIdx:], n.children[childIdx+1:])
+		}
+	}
+
+	clone := allocNodeWithEntries(newDataMap, newNodeMap, remChildren, len(n.entries)+1)
+	if entryIdx > 0 {
+		copy(clone.entries, n.entries[:entryIdx])
+	}
+	clone.entries[entryIdx] = e
+	if entryIdx < len(n.entries) {
+		copy(clone.entries[entryIdx+1:], n.entries[entryIdx:])
+	}
+	return clone
 }
 
-func (n *node[K, V]) isEmpty() bool {
-	return n.collision == nil && n.dataMap == 0 && n.nodeMap == 0
-}
-
-// rehashForSplit recomputes the hash of a stored entry whose slot a new
-// entry landed on, forcing the bits below shift to match the incoming hash.
-// Those bits are the path both entries provably share, so for a stable
-// hasher the splice is a no-op. A key whose hash is unstable (a
+// rehashForSplit recomputes the hash of a stored entry whose slot or collision
+// bucket a new entry landed on, forcing the bits below shift to match the
+// incoming hash. Those bits are the path both entries provably share, so for a
+// stable hasher the splice is a no-op. A key whose hash is unstable (a
 // NaN-containing key under the default hasher) may rehash to a value whose
-// only disagreement with the incoming hash lies below shift; passing that
-// raw value to mergeEntries would recurse past the last fragment without
-// ever diverging. The splice pins the shared bits so the hashes are either
-// identical (collision node) or diverge at a fragment >= shift.
-func rehashForSplit[K, V any](old entry[K, V], hash uint64, shift uint, h Hasher[K]) uint64 {
+// only disagreement with the incoming hash lies below shift; pinning the
+// shared low bits guarantees the hashes are either identical (collision node)
+// or diverge at some fragment >= shift. When splitting an inline entry at the
+// final 4-bit level (shift == 60, so this helper receives shift == 65), Go's
+// unsigned shift yields uint64(1)<<65 == 0 and low == ^uint64(0), pinning all
+// 64 bits so mergeEntries terminates immediately in a collision leaf.
+func rehashForSplit[K comparable, V any](old entry[K, V], hash uint64, shift uint, h Hasher[K]) uint64 {
 	low := uint64(1)<<shift - 1
-	return h.Hash(old.key)&^low | hash&low
+	return hashKey(old.key, h)&^low | hash&low
 }
 
-// mergeEntries builds the subtree holding two entries that share the path
-// down to shift. Equal hashes collide; unequal hashes diverge at some
-// fragment at shift <= 60, terminating the recursion.
-func mergeEntries[K, V any](a entry[K, V], aHash uint64, b entry[K, V], bHash uint64, shift uint) *node[K, V] {
+// mergeEntries builds the immutable subtree holding two entries that share the
+// path down to shift. Equal hashes form a collision node; unequal hashes
+// diverge at some fragment at shift <= 60, terminating recursion.
+func mergeEntries[K comparable, V any](a entry[K, V], aHash uint64, b entry[K, V], bHash uint64, shift uint) *node[K, V] {
 	if aHash == bHash {
-		return newCollisionNode(aHash, []entry[K, V]{a, b})
+		return newPairNode(0, a, b)
 	}
 
 	aBit := bitpos(fragment(aHash, shift))
 	bBit := bitpos(fragment(bHash, shift))
 	if aBit != bBit {
-		n := &node[K, V]{dataMap: aBit | bBit}
 		if aBit < bBit {
-			n.entries = []entry[K, V]{a, b}
-		} else {
-			n.entries = []entry[K, V]{b, a}
+			return newPairNode(aBit|bBit, a, b)
 		}
-		return n
+		return newPairNode(aBit|bBit, b, a)
 	}
 
 	child := mergeEntries(a, aHash, b, bHash, shift+fragmentBits)
-	return &node[K, V]{nodeMap: aBit, children: []*node[K, V]{child}}
+	return newSingleChildNode(aBit, child)
 }
 
 func fragment(hash uint64, shift uint) uint32 {
@@ -448,41 +567,4 @@ func bitpos(fragment uint32) uint32 {
 
 func index(bitmap, bit uint32) int {
 	return bits.OnesCount32(bitmap & (bit - 1))
-}
-
-func insertEntryCopy[K, V any](entries []entry[K, V], idx int, e entry[K, V]) []entry[K, V] {
-	out := make([]entry[K, V], len(entries)+1)
-	copy(out, entries[:idx])
-	out[idx] = e
-	copy(out[idx+1:], entries[idx:])
-	return out
-}
-
-func removeEntry[K, V any](entries []entry[K, V], idx int) []entry[K, V] {
-	out := make([]entry[K, V], len(entries)-1)
-	copy(out, entries[:idx])
-	copy(out[idx:], entries[idx+1:])
-	return out
-}
-
-func removeCollision[K, V any](entries []collisionEntry[K, V], idx int) []collisionEntry[K, V] {
-	out := make([]collisionEntry[K, V], len(entries)-1)
-	copy(out, entries[:idx])
-	copy(out[idx:], entries[idx+1:])
-	return out
-}
-
-func insertChildCopy[K, V any](children []*node[K, V], idx int, child *node[K, V]) []*node[K, V] {
-	out := make([]*node[K, V], len(children)+1)
-	copy(out, children[:idx])
-	out[idx] = child
-	copy(out[idx+1:], children[idx:])
-	return out
-}
-
-func removeChild[K, V any](children []*node[K, V], idx int) []*node[K, V] {
-	out := make([]*node[K, V], len(children)-1)
-	copy(out, children[:idx])
-	copy(out[idx:], children[idx+1:])
-	return out
 }

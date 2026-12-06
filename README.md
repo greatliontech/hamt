@@ -1,11 +1,12 @@
 # hamt
 
-`hamt` is a generic immutable hash map for Go.
+`hamt` is a generic persistent hash map for Go implemented as a 32-way
+Compressed Hash-Array Mapped Prefix-tree (CHAMP).
 
-The map is persistent: `Set` and `Delete` return new maps while previous maps
-remain valid snapshots that may share structure. A published map is safe for
-concurrent readers as long as callers do not mutate data reachable through
-keys or values.
+Every `Map` update (`Set`, `Delete`) returns a new map while leaving previous
+maps intact as immutable snapshots that share unmodified subtrees. A published
+`Map` is safe for concurrent readers without locks as long as callers do not
+mutate data reachable through keys or values.
 
 ## Installation
 
@@ -15,41 +16,48 @@ go get github.com/greatliontech/hamt
 
 ## Usage
 
-`New` keys the map by language equality: the key type must be `comparable`,
-keys are compared with `==`, and hashes come from a hash function seeded once
-per process.
+### Default Key Identity (`==`)
+
+The zero value of `Map[K, V]` is an empty map ready to use without calling
+`New`. Both the zero value and `New` key the map by Go language equality (`==`)
+with a hash function seeded once per process:
 
 ```go
-m := hamt.New[string, int]()
+var m hamt.Map[string, int]
 m = m.Set("jane", 100)
 
 v, ok := m.Get("jane")
 fmt.Println(v, ok) // 100 true
 
-n := m.Delete("jane")
-fmt.Println(n.Len(), m.Len()) // 0 1
+next := m.Delete("jane")
+fmt.Println(next.Len(), m.Len()) // 0 1
 
 m.Range(func(k string, v int) bool {
- fmt.Println(k, v)
- return true
+	fmt.Println(k, v)
+	return true
 })
 ```
 
-`NewWithHasher` takes a `Hasher[K]` instead, for custom key identity or for
-key types that are not comparable:
+### Custom Key Identity (`Hasher[K]`)
+
+`NewWithHasher` defines key identity via a custom `Hasher[K]` (for example,
+case-insensitive string keys or deterministic seedless hashing). Passing a nil
+`Hasher` panics immediately:
 
 ```go
 m := hamt.NewWithHasher[string, string](caseInsensitiveHasher{})
 ```
 
-A `Hasher[K]` defines what "the same key" means: `Equal` must be an
-equivalence relation, equal keys must hash equally, and hashes must be stable
-while a key is stored.
+`Hasher[K]` requires `Equal` to be an equivalence relation, equal keys to
+produce equal 64-bit hashes, and hashes to remain stable while a key is stored.
+Full 64-bit hash collisions between distinct keys are resolved in compact
+collision leaves via `Equal`.
 
-For bulk construction, use a builder. It mutates private state, so building
-avoids the per-operation copying of the persistent path. `Map` returns the
-built immutable map and invalidates the builder. `NewBuilder` and
-`NewBuilderWithHasher` mirror the map constructors:
+### Bulk Construction and Batch Updates (`Builder`)
+
+`NewBuilder` and `NewBuilderWithHasher` build a map from scratch by mutating
+owned nodes in place before `Builder.Map` freezes and returns the immutable
+`Map` in $O(1)$ time (invalidating the builder):
 
 ```go
 b := hamt.NewBuilder[string, int]()
@@ -58,33 +66,73 @@ b.Set("susy", 200)
 m := b.Map()
 ```
 
-## Comparison with benbjohnson/immutable
+To apply a batch of updates to an existing `Map` without per-operation path
+allocations, `m.Builder()` initializes a `Builder` that shares `m`'s nodes
+copy-on-write on first touch along each mutated path and mutates builder-owned
+nodes in place thereafter:
 
-Median ns/op against [`benbjohnson/immutable`](https://github.com/benbjohnson/immutable)
-v0.4.3 `Map`, the library `hamt` was built to replace. Both sides use the
-same splitmix64-derived hasher over `uint64` keys (`immutable` hashes to 32
-bits, `hamt` to 64 — each library's own design) and run in one binary so
-samples interleave. benchstat over 8 runs pinned to the P-cores of an Intel
-Core Ultra 7 258V, Go 1.26; every delta below is p < 0.01, sizes are
-entries in the map.
+```go
+b := m.Builder()
+b.Set("susy", 250)
+b.Set("alex", 300)
+b.Delete("jane")
+m2 := b.Map() // m remains unchanged
+```
 
-| Operation    | Library   |     1 |     8 |    32 |    1024 |
-| ------------ | --------- | ----: | ----: | ----: | ------: |
-| Get (hit)    | immutable |   4.5 |   7.9 |  11.5 |    23.0 |
-|              | hamt      |   4.9 |   4.8 |   8.7 |    15.7 |
-| Set (insert) | immutable |  78.6 | 799.0 | 181.6 |   342.6 |
-|              | hamt      |  55.1 |  86.7 | 116.8 |   213.8 |
-| Set (update) | immutable |  70.2 | 141.8 | 285.6 |   461.2 |
-|              | hamt      |  52.6 |  94.5 | 140.7 |   302.6 |
-| Delete (hit) | immutable |  44.9 | 118.8 | 248.9 |   501.9 |
-|              | hamt      |  47.0 |  88.5 | 158.3 |   374.2 |
-| Build (Set)  | immutable |  83.6 | 975.9 | 8,075 | 439,800 |
-|              | hamt      |  67.6 | 587.3 | 4,158 | 301,200 |
-| Builder      | immutable |  64.0 | 354.2 | 3,160 |  91,330 |
-|              | hamt      |  53.2 | 217.5 | 1,614 |  50,810 |
+## Design Notes
 
-Suite geomean: `hamt` is 37% faster, allocating 34% fewer bytes and 44%
-fewer objects per operation. `immutable` wins two cells: Get at a single
-entry (by 0.4 ns) and Delete at a single entry allocates 49 B to `hamt`'s
-64 B. The 8-entry insert outlier is `immutable` promoting its compact
-array node to a full HAMT node; `hamt` has no such cliff.
+- **32-way CHAMP layout:** Each branch node packs two 32-bit bitmaps (`dataMap`
+  for inline key/value entries and `nodeMap` for child subtrees) alongside
+  compact entry and child slices. Inline entries stay near the root until a
+  5-bit hash fragment collides, keeping shallow trees compact and cache-local.
+- **Canonical deletion:** Deleting entries collapses singleton non-root
+  branches and two-entry collision leaves back into their parents, so maps
+  retain canonical shape independent of insertion and deletion history.
+- **Co-allocated slabs:** Persistent node clones co-allocate the 56-byte node
+  header with small entry and child backing arrays in a single heap object,
+  cutting per-write allocations in half.
+
+## Benchmarks
+
+Median latency and allocations (`go test -bench=. -benchmem`, 6 interleaved
+runs) across map sizes (entries in map):
+
+### Intel Core Ultra 7 258V (`linux/amd64`)
+
+| Operation (`Map[uint64, int]`) | 1 | 8 | 32 | 1,024 | 32,768 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Get` (hit) | 9.8 ns | 10.2 ns | 11.8 ns | 22.5 ns | 37.4 ns |
+| `Get` (miss) | 9.5 ns | 11.5 ns | 10.3 ns | 12.3 ns | 16.3 ns |
+| `Set` (insert) | 82.6 ns (1 alloc) | 202 ns (1 alloc) | 270 ns (2 allocs) | 473 ns (2–3 allocs) | 800 ns (4 allocs) |
+| `Set` (overwrite) | 67.2 ns (1 alloc) | 164 ns (1 alloc) | 235 ns (1 alloc) | 436 ns (2 allocs) | 829 ns (3 allocs) |
+| `Delete` (hit) | 11.3 ns (0 allocs) | 158 ns (1 alloc) | 249 ns (1 alloc) | 507 ns (2 allocs) | 858 ns (3 allocs) |
+| `NewBuilder` (full build) | 66.6 ns | 521 ns | 2.44 µs | 97.1 µs | 5.24 ms |
+
+| Operation (`Map[string, *V]`, 36-byte keys) | 32 | 1,024 | 32,768 |
+| :--- | ---: | ---: | ---: |
+| `Get` (hit) | 18.1 ns | 33.6 ns | 56.4 ns |
+| `Set` (insert) | 376 ns (2 allocs) | 628 ns (2–3 allocs) | 677 ns (4 allocs) |
+| `Set` (overwrite) | 293 ns (1 alloc) | 542 ns (2 allocs) | 688 ns (3 allocs) |
+| `Delete` (hit) | 351 ns (1 alloc) | 636 ns (2 allocs) | 735 ns (3 allocs) |
+| Batch 16 updates (persistent `Set`) | — | 8.98 µs (42 allocs) | 10.85 µs (58 allocs) |
+| Batch 16 updates (`Map.Builder`) | — | 6.65 µs (26 allocs) | 10.74 µs (41 allocs) |
+
+### AMD Ryzen AI 9 HX 370 (`linux/amd64`)
+
+| Operation (`Map[uint64, int]`) | 1 | 8 | 32 | 1,024 | 32,768 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Get` (hit) | 15.6 ns | 15.8 ns | 18.0 ns | 29.9 ns | 45.4 ns |
+| `Get` (miss) | 17.2 ns | 19.6 ns | 17.6 ns | 19.2 ns | 23.8 ns |
+| `Set` (insert) | 78.8 ns (1 alloc) | 194 ns (1 alloc) | 239 ns (2 allocs) | 435 ns (2–3 allocs) | 623 ns (4 allocs) |
+| `Set` (overwrite) | 62.7 ns (1 alloc) | 125 ns (1 alloc) | 175 ns (1 alloc) | 352 ns (2 allocs) | 567 ns (3 allocs) |
+| `Delete` (hit) | 16.8 ns (0 allocs) | 131 ns (1 alloc) | 210 ns (1 alloc) | 443 ns (2 allocs) | 640 ns (3 allocs) |
+| `NewBuilder` (full build) | 61.7 ns | 358 ns | 2.07 µs | 97.5 µs | 4.61 ms |
+
+| Operation (`Map[string, *V]`, 36-byte keys) | 32 | 1,024 | 32,768 |
+| :--- | ---: | ---: | ---: |
+| `Get` (hit) | 24.6 ns | 36.0 ns | 57.4 ns |
+| `Set` (insert) | 314 ns (2 allocs) | 494 ns (2–3 allocs) | 584 ns (4 allocs) |
+| `Set` (overwrite) | 237 ns (1 alloc) | 417 ns (2 allocs) | 554 ns (3 allocs) |
+| `Delete` (hit) | 251 ns (1 alloc) | 512 ns (2 allocs) | 616 ns (3 allocs) |
+| Batch 16 updates (persistent `Set`) | — | 6.83 µs (42 allocs) | 9.07 µs (58 allocs) |
+| Batch 16 updates (`Map.Builder`) | — | 5.60 µs (26 allocs) | 8.93 µs (41 allocs) |

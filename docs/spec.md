@@ -1,53 +1,62 @@
 # Immutable Map Specification
 
-This package provides a generic immutable hash map for Go.
+This package provides a generic immutable hash map for Go implemented as a
+32-way Compressed Hash-Array Mapped Prefix-tree (CHAMP).
 
 ## Public Contract
 
-- `Map[K, V]` stores at most one value for each key according to the map's `Hasher[K]`.
-- `New[K, V]()` creates an empty map keyed by language equality. The key type must satisfy `comparable`; keys are the same map key exactly when `==` reports them equal.
-- `NewWithHasher[K, V](hasher)` creates an empty map whose key identity is defined by `hasher`. `hasher` must be non-nil before an operation needs to hash a key.
+- `Map[K comparable, V any]` stores at most one value for each key.
+- The zero value of `Map[K, V]` is an empty map keyed by language equality, ready to use without calling `New`.
+- `New[K, V]()` returns an empty map keyed by language equality: keys are the same map key exactly when `==` reports them equal.
+- `NewWithHasher[K, V](hasher)` returns an empty map whose key identity is defined by `hasher`. Passing a nil `hasher` panics immediately.
 - `Len` returns the number of reachable key/value pairs.
 - `Get` returns the value for a key and whether the key exists.
 - `Set` returns a map where the key is associated with the supplied value.
-- `Delete` returns a map where the key is absent. Deleting a missing key returns an equivalent map.
+- `Delete` returns a map where the key is absent. Deleting a missing key returns an equivalent map without allocating.
 - `Range` visits each key/value pair until the callback returns false or all entries have been visited.
-- `Builder[K, V]` efficiently constructs a map through mutable `Set` and `Delete` operations before returning an immutable `Map`.
+- `Map.Builder()` returns a mutable `*Builder[K, V]` initialized with the map's entries and key identity, sharing internal structure copy-on-write.
+- `NewBuilder[K, V]()` and `NewBuilderWithHasher[K, V](hasher)` return empty builders with the same key-identity semantics as `New` and `NewWithHasher` (panicking immediately if `hasher` is nil).
 
 ## Immutability
 
-Every update operation is persistent. A map returned by `Set` or `Delete` may share internal structure with its source map, but it must not mutate any previously returned map. A map is safe for concurrent readers after publication when callers do not mutate data reachable through keys or values.
+Every `Map` update operation is persistent. A map returned by `Set`, `Delete`, or `Builder.Map` may share internal structure with its source map, and no subsequent `Map` or `Builder` mutation may modify any previously published `Map`. A published `Map` is safe for concurrent readers as long as callers do not mutate data reachable through keys or values.
 
 ## Builder
 
-`NewBuilder[K, V]()` and `NewBuilderWithHasher[K, V](hasher)` create empty builders with the same key-identity choices as `New` and `NewWithHasher`. `Builder.Set` and `Builder.Delete` mutate the builder and do not return a new builder. `Builder.Map` returns the built immutable map and invalidates the builder. Any later builder method call after `Map` must panic.
+`Builder[K, V]` constructs or updates a map in place before freezing it into an immutable `Map`:
 
-The map returned by `Builder.Map` follows the same immutability, hashing, equality, collision, iteration, and structural canonicalization rules as any other `Map`.
+- A builder created by `NewBuilder` or `NewBuilderWithHasher` starts empty and mutates newly created nodes in place.
+- A builder created by `m.Builder()` starts with `m`'s contents and key identity, cloning shared nodes from `m` on first write along each mutated path and mutating builder-owned nodes in place across subsequent operations.
+- `Builder.Len` returns the current number of reachable key/value pairs in the builder, and `Builder.Get` returns the current value for a key and whether it exists.
+- `Builder.Set` and `Builder.Delete` mutate the builder (`Builder` is not safe for concurrent access without external synchronization).
+- `Builder.Map` returns the built immutable `Map` in $O(1)$ time and invalidates the builder. Any method call on a `nil` `*Builder`, an uninitialized zero-value `Builder`, or an invalidated builder (including shallow copies made before `Map`) panics.
+
+The map returned by `Builder.Map` obeys the same immutability, hashing, equality, collision, iteration, and structural canonicalization invariants as a map built via `Map.Set` and `Map.Delete`.
 
 ## Hashing And Equality
 
-`Hasher[K]` defines the key identity contract:
+`Hasher[K]` defines custom key identity:
 
-- `Equal(a, b)` is true exactly when `a` and `b` are the same map key.
+- `Equal(a, b)` is true exactly when `a` and `b` represent the same map key.
 - If `Equal(a, b)` is true, `Hash(a)` and `Hash(b)` must be equal.
-- If the same key is hashed multiple times while it is stored in a map, the hash must be stable.
+- While a key is stored in a map, `Hash(k)` must be stable across calls.
 
 Violating this contract makes lookups, updates, and deletes undefined for the affected keys.
 
 ### Default Key Identity
 
-`New` and `NewBuilder` use language equality: `Equal` is `==`, and hashes come from a hash function seeded once per process. For any key `k` with `k == k`, the hash is stable for the lifetime of the process, satisfying the stability requirement above. Keys not equal to themselves (those containing NaN) hash unpredictably on each call and are never `Equal` to any key; as with Go's builtin maps, such keys are insert-only and unreachable once stored. Hashes are not stable across processes; consequently iteration order over default-keyed maps may differ between runs, which the Iteration section already permits.
+Zero-value maps, `New`, and `NewBuilder` use language equality: `Equal` is `==`, and hashes come from a hash function seeded once per process. For any key `k` with `k == k`, the hash is stable for the lifetime of the process. Keys not equal to themselves (values containing `NaN`) hash unpredictably on each call and are never `==` to any key; as with Go's builtin `map`, such keys are insert-only and unreachable by `Get` or `Delete` once stored, while splits and collision expansions still terminate cleanly. Because process seeds vary across runs, iteration order over default-keyed maps may differ between processes.
 
-Interface keys holding non-comparable dynamic values panic when an operation hashes the key (`Set` always; `Get` and `Delete` on non-empty maps), as `==` does.
+Interface keys (`any`) holding non-comparable dynamic values panic when hashed or compared, matching Go's `==` and builtin `map` behavior.
 
 ## Collision Semantics
 
-Distinct keys may have the same hash. The map must preserve all distinct colliding keys and use `Equal` to disambiguate them.
+Distinct keys may produce identical 64-bit hashes. Collision nodes preserve all distinct colliding keys and disambiguate them via equality (`==` or `Hasher.Equal`).
 
 ## Iteration
 
-Iteration order is deterministic for a fixed map, hash function, and insertion history, but it is not sorted and is not part of the compatibility contract.
+Iteration order is deterministic for a fixed map, hash function, and mutation history, but is unsorted and is not part of the compatibility contract.
 
 ## Structural Canonicalization
 
-Deletes must remove empty branches. When a delete leaves an intermediate branch containing only a single direct entry, that branch is collapsed so future operations do not retain avoidable singleton path nodes.
+Empty nodes never appear in a map (`Len() == 0` has a nil root). Deletes remove empty branches and collapse any non-root branch or collision node reduced to a single entry into its parent so trees retain no avoidable singleton path chains.

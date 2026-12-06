@@ -7,7 +7,7 @@ tasks:
       - task --list
 
   test:
-    desc: Run unit tests
+    desc: Run unit and property tests
     cmds:
       - go test ./...
 
@@ -21,54 +21,23 @@ tasks:
     cmds:
       - go test -cover ./...
 
-  cover:func:
-    desc: Show function coverage; override COVER_PROFILE
+  fuzz:
+    desc: Run fuzz suite; override FUZZ_TIME
     cmds:
-      - mkdir -p "$(dirname "${COVER_PROFILE:-/tmp/opencode/hamt-coverage.out}")"
-      - go test -coverprofile="${COVER_PROFILE:-/tmp/opencode/hamt-coverage.out}" ./...
-      - go tool cover -func="${COVER_PROFILE:-/tmp/opencode/hamt-coverage.out}"
-
-  cover:html:
-    desc: Write HTML coverage report; override COVER_PROFILE and COVER_HTML
-    cmds:
-      - mkdir -p "$(dirname "${COVER_PROFILE:-/tmp/opencode/hamt-coverage.out}")"
-      - mkdir -p "$(dirname "${COVER_HTML:-/tmp/opencode/hamt-coverage.html}")"
-      - go test -coverprofile="${COVER_PROFILE:-/tmp/opencode/hamt-coverage.out}" ./...
-      - go tool cover -html="${COVER_PROFILE:-/tmp/opencode/hamt-coverage.out}" -o "${COVER_HTML:-/tmp/opencode/hamt-coverage.html}"
+      - go test -run=^$ -fuzz=FuzzMapAndBuilderOps -fuzztime="${FUZZ_TIME:-10s}" .
 
   check:
     desc: Run standard verification
     cmds:
-      - task test
+      - go vet ./...
       - task test:race
 
   bench:quick:
-    desc: Run one-iteration benchmark smoke test
+    desc: Run one-iteration benchmark smoke check
     cmds:
-      - go test -run=^$ -bench=BenchmarkMap -benchmem -benchtime=1x ./...
+      - go test -run=^$ -bench=. -benchmem -benchtime=1x ./...
 
   bench:
-    desc: Run benchmark matrix; override BENCH_TIME and BENCH_COUNT
+    desc: Run benchmark matrix; override BENCH, BENCH_TIME, and BENCH_COUNT
     cmds:
-      - go test -run=^$ -bench=BenchmarkMap -benchmem -benchtime="${BENCH_TIME:-1s}" -count="${BENCH_COUNT:-10}" ./...
-
-  bench:builder:
-    desc: Run builder benchmarks; override BENCH_TIME and BENCH_COUNT
-    cmds:
-      - go test -run=^$ -bench=BenchmarkMapBuilderBuild -benchmem -benchtime="${BENCH_TIME:-1s}" -count="${BENCH_COUNT:-10}" ./...
-
-  bench:profile:
-    desc: Profile one benchmark; override BENCH, BENCH_TIME, PROFILE_DIR
-    cmds:
-      - mkdir -p "${PROFILE_DIR:-/tmp/opencode/hamt-profiles}"
-      - go test -run=^$ -bench="${BENCH:-BenchmarkMapBuilderBuild/1024$}" -benchmem -benchtime="${BENCH_TIME:-5s}" -cpuprofile="${PROFILE_DIR:-/tmp/opencode/hamt-profiles}/cpu.out" -memprofile="${PROFILE_DIR:-/tmp/opencode/hamt-profiles}/mem.out" ./...
-
-  pprof:cpu:
-    desc: Show CPU profile top; override PROFILE_DIR
-    cmds:
-      - go tool pprof -top "${PROFILE_DIR:-/tmp/opencode/hamt-profiles}/cpu.out"
-
-  pprof:mem:
-    desc: Show allocation profile top; override PROFILE_DIR
-    cmds:
-      - go tool pprof -top -sample_index=alloc_space "${PROFILE_DIR:-/tmp/opencode/hamt-profiles}/mem.out"
+      - go test -run=^$ -bench="${BENCH:-.}" -benchmem -benchtime="${BENCH_TIME:-200ms}" -count="${BENCH_COUNT:-6}" .

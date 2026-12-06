@@ -48,6 +48,25 @@ func ExampleBuilder() {
 	// false
 }
 
+func ExampleMap_Builder() {
+	var base hamt.Map[string, int]
+	base = base.Set("a", 1).Set("b", 2)
+
+	b := base.Builder()
+	b.Set("b", 20)
+	b.Set("c", 30)
+	next := b.Map()
+
+	baseB, _ := base.Get("b")
+	nextB, _ := next.Get("b")
+	fmt.Println(base.Len(), baseB)
+	fmt.Println(next.Len(), nextB)
+
+	// Output:
+	// 2 2
+	// 3 20
+}
+
 func ExampleHasher() {
 	m := hamt.NewWithHasher[string, string](caseInsensitiveHasher{})
 	m = m.Set("Jane", "first")

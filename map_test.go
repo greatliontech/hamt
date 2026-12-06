@@ -2,13 +2,47 @@ package hamt
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"math/bits"
 	"sync"
 	"testing"
-	"testing/quick"
 )
+
+func TestZeroValueMapIsUsable(t *testing.T) {
+	var m Map[string, int]
+	if m.Len() != 0 {
+		t.Fatalf("zero-value Len() = %d, want 0", m.Len())
+	}
+	if _, ok := m.Get("a"); ok {
+		t.Fatal("zero-value Get returned true")
+	}
+	if d := m.Delete("a"); d.Len() != 0 {
+		t.Fatal("zero-value Delete mutated empty map")
+	}
+	m.Range(func(string, int) bool {
+		t.Fatal("zero-value Range visited entry")
+		return true
+	})
+
+	m1 := m.Set("jane", 100)
+	assertLen(t, m, 0)
+	assertLen(t, m1, 1)
+	assertGet(t, m1, "jane", 100)
+	validateMap(t, m1)
+
+	b := m.Builder()
+	b.Set("susy", 200)
+	m2 := b.Map()
+	assertLen(t, m, 0)
+	assertGet(t, m2, "susy", 200)
+	validateMap(t, m2)
+}
+
+func TestNewWithNilHasherPanicsImmediately(t *testing.T) {
+	assertPanics(t, func() {
+		_ = NewWithHasher[int, int](nil)
+	})
+}
 
 func TestMapSetGetLen(t *testing.T) {
 	m := NewWithHasher[int, string](testIntHasher{})
@@ -26,7 +60,7 @@ func TestMapSetGetLen(t *testing.T) {
 	assertLen(t, m, 2)
 	assertGet(t, m, 1, "one")
 	assertGet(t, m, 2, "two")
-	assertMissing[int, string](t, m, 3)
+	assertMissing(t, m, 3)
 	validateMap(t, m)
 }
 
@@ -48,7 +82,7 @@ func TestMapSetInsertDoesNotMutateSnapshot(t *testing.T) {
 
 	assertLen(t, m, 1)
 	assertGet(t, m, 1, "one")
-	assertMissing[uint64, string](t, m, 2)
+	assertMissing(t, m, 2)
 	assertLen(t, n, 2)
 	assertGet(t, n, 1, "one")
 	assertGet(t, n, 2, "two")
@@ -64,12 +98,88 @@ func TestMapSetEntryToBranchDoesNotMutateSnapshot(t *testing.T) {
 
 	assertLen(t, m, 1)
 	assertGet(t, m, 0, "zero")
-	assertMissing[uint64, string](t, m, 32)
+	assertMissing(t, m, 32)
 	assertLen(t, n, 2)
 	assertGet(t, n, 0, "zero")
 	assertGet(t, n, 32, "thirty-two")
 	validateMap(t, m)
 	validateMap(t, n)
+}
+
+func TestMapHighBitShift60DivergenceAndMultiLevelCollapse(t *testing.T) {
+	// Keys 0 and 1<<63 agree on all 12 low 5-bit fragments (bits 0..59) and
+	// diverge only in the top 4-bit fragment at shift == 60.
+	m := NewWithHasher[uint64, string](identityUint64Hasher{})
+	k0 := uint64(0)
+	k1 := uint64(1) << 63
+
+	m = m.Set(k0, "low")
+	m = m.Set(k1, "high")
+	assertLen(t, m, 2)
+	assertGet(t, m, k0, "low")
+	assertGet(t, m, k1, "high")
+	validateMap(t, m)
+
+	// Deleting k1 must collapse the entire 12-level singleton chain back to a
+	// single direct entry at root.
+	collapsed := m.Delete(k1)
+	assertLen(t, collapsed, 1)
+	assertGet(t, collapsed, k0, "low")
+	assertMissing(t, collapsed, k1)
+	if _, ok := collapsed.root.singleton(); !ok {
+		t.Fatal("multi-level delete did not collapse to singleton root")
+	}
+	validateMap(t, collapsed)
+	validateMap(t, m)
+}
+
+func TestMapAllBranchAritiesAndOversizedEntries(t *testing.T) {
+	// Exercise every entry slab size 1..32 at root and every child slab size
+	// 1..32 at root, plus oversized (> 64 B) value structs.
+	m := NewWithHasher[uint64, int](identityUint64Hasher{})
+	for slot := uint64(0); slot < 32; slot++ {
+		m = m.Set(slot, int(slot))
+		assertLen(t, m, int(slot+1))
+		validateMap(t, m)
+	}
+	// Trigger splits across all 32 root slots so children grows 1..32 while
+	// entries shrinks 31..0.
+	for slot := uint64(0); slot < 32; slot++ {
+		m = m.Set(slot|(1<<5), int(slot+100))
+		validateMap(t, m)
+	}
+	// Update through a full 32-child root (len(root.children) == 32).
+	m = m.Set(2|(2<<5), 999)
+	assertGet(t, m, 2|(2<<5), 999)
+	validateMap(t, m)
+	m = m.Delete(2 | (2 << 5))
+	validateMap(t, m)
+	// Collapse all 32 children back to entries 1..32.
+	for slot := uint64(0); slot < 32; slot++ {
+		m = m.Delete(slot | (1 << 5))
+		validateMap(t, m)
+	}
+	for slot := uint64(0); slot < 32; slot++ {
+		m = m.Delete(slot)
+		validateMap(t, m)
+	}
+	assertLen(t, m, 0)
+
+	// Oversized value (> 64 B) exercises non-coallocated fallback.
+	type bigValue [128]byte
+	bm := NewWithHasher[uint64, bigValue](identityUint64Hasher{})
+	for i := uint64(0); i < 10; i++ {
+		var v bigValue
+		v[0] = byte(i)
+		bm = bm.Set(i, v)
+		validateMap(t, bm)
+	}
+	for i := uint64(0); i < 10; i++ {
+		got, ok := bm.Get(i)
+		if !ok || got[0] != byte(i) {
+			t.Fatalf("bigValue Get(%d) = %v, %v", i, got[0], ok)
+		}
+	}
 }
 
 func TestMapDelete(t *testing.T) {
@@ -82,7 +192,7 @@ func TestMapDelete(t *testing.T) {
 
 	assertLen(t, n, 2)
 	assertGet(t, n, 1, "one")
-	assertMissing[int, string](t, n, 2)
+	assertMissing(t, n, 2)
 	assertGet(t, n, 3, "three")
 	assertGet(t, m, 2, "two")
 	validateMap(t, n)
@@ -112,10 +222,10 @@ func TestMapSnapshotsAreImmutable(t *testing.T) {
 	m2 := m1.Set(1, "uno")
 	m3 := m2.Delete(1)
 
-	assertMissing[int, string](t, m0, 1)
+	assertMissing(t, m0, 1)
 	assertGet(t, m1, 1, "one")
 	assertGet(t, m2, 1, "uno")
-	assertMissing[int, string](t, m3, 1)
+	assertMissing(t, m3, 1)
 
 	validateMap(t, m1)
 	validateMap(t, m2)
@@ -135,7 +245,7 @@ func TestMapDeleteFromBranchDoesNotMutateSnapshot(t *testing.T) {
 	assertGet(t, m, 64, "sixty-four")
 	assertGet(t, n, 0, "zero")
 	assertGet(t, n, 32, "thirty-two")
-	assertMissing[uint64, string](t, n, 64)
+	assertMissing(t, n, 64)
 	validateMap(t, m)
 	validateMap(t, n)
 }
@@ -159,22 +269,23 @@ func TestMapSetInBranchDoesNotMutateSnapshot(t *testing.T) {
 }
 
 func TestMapForcedHashCollisions(t *testing.T) {
+	// Use 40 colliding keys (> 32) so collision slices exceed max branch arity.
 	m := NewWithHasher[int, string](constantIntHasher{})
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 40; i++ {
 		m = m.Set(i, fmt.Sprintf("value-%d", i))
 	}
 
-	assertLen(t, m, 20)
-	for i := 0; i < 20; i++ {
+	assertLen(t, m, 40)
+	for i := 0; i < 40; i++ {
 		assertGet(t, m, i, fmt.Sprintf("value-%d", i))
 	}
 
 	m = m.Set(7, "updated")
 	m = m.Delete(3)
 
-	assertLen(t, m, 19)
+	assertLen(t, m, 39)
 	assertGet(t, m, 7, "updated")
-	assertMissing[int, string](t, m, 3)
+	assertMissing(t, m, 3)
 	validateMap(t, m)
 }
 
@@ -183,7 +294,7 @@ func TestMapCollisionGetHashMismatch(t *testing.T) {
 	m = m.Set(1, "one")
 	m = m.Set(2, "two")
 
-	assertMissing[int, string](t, m, 3)
+	assertMissing(t, m, 3)
 	validateMap(t, m)
 }
 
@@ -221,7 +332,7 @@ func TestMapCollisionInsertDoesNotMutateSnapshot(t *testing.T) {
 	assertLen(t, m, 2)
 	assertGet(t, m, 1, "one")
 	assertGet(t, m, 2, "two")
-	assertMissing[int, string](t, m, 3)
+	assertMissing(t, m, 3)
 	assertLen(t, n, 3)
 	assertGet(t, n, 1, "one")
 	assertGet(t, n, 2, "two")
@@ -241,13 +352,13 @@ func TestMapCollisionInsertFromBuilderDoesNotAliasSiblings(t *testing.T) {
 	p := m.Set(5, "five")
 
 	assertLen(t, m, 3)
-	assertMissing[int, string](t, m, 4)
-	assertMissing[int, string](t, m, 5)
+	assertMissing(t, m, 4)
+	assertMissing(t, m, 5)
 	assertLen(t, n, 4)
 	assertGet(t, n, 4, "four")
-	assertMissing[int, string](t, n, 5)
+	assertMissing(t, n, 5)
 	assertLen(t, p, 4)
-	assertMissing[int, string](t, p, 4)
+	assertMissing(t, p, 4)
 	assertGet(t, p, 5, "five")
 	validateMap(t, m)
 	validateMap(t, n)
@@ -281,7 +392,7 @@ func TestMapCollisionDeleteDoesNotMutateSnapshot(t *testing.T) {
 	assertLen(t, m, 3)
 	assertGet(t, m, 2, "two")
 	assertLen(t, n, 2)
-	assertMissing[int, string](t, n, 2)
+	assertMissing(t, n, 2)
 	assertGet(t, n, 1, "one")
 	assertGet(t, n, 3, "three")
 	validateMap(t, m)
@@ -311,7 +422,7 @@ func TestMapCollisionExpansionDoesNotMutateSnapshot(t *testing.T) {
 	assertLen(t, m, 2)
 	assertGet(t, m, 1, "one")
 	assertGet(t, m, 2, "two")
-	assertMissing[int, string](t, m, 3)
+	assertMissing(t, m, 3)
 	assertLen(t, n, 3)
 	assertGet(t, n, 1, "one")
 	assertGet(t, n, 2, "two")
@@ -328,7 +439,7 @@ func TestMapCollisionExpansionDeepDivergence(t *testing.T) {
 	n := m.Set(4, "four")
 
 	assertLen(t, m, 2)
-	assertMissing[int, string](t, m, 4)
+	assertMissing(t, m, 4)
 	assertLen(t, n, 3)
 	assertGet(t, n, 1, "one")
 	assertGet(t, n, 2, "two")
@@ -356,20 +467,18 @@ func TestMapDeleteCanonicalizesSingletonCollision(t *testing.T) {
 }
 
 // corruptSingletonCollisionRoot builds a tree whose collision child holds a
-// single entry — a state no reachable operation produces, since collision
-// nodes are created with two entries and collapse through singleton() before
-// dropping below that.
+// single entry — an unreachable state in valid trees, used to verify defensive
+// empty-child panics.
 func corruptSingletonCollisionRoot() *node[int, string] {
-	corrupt := &node[int, string]{collision: &collisionNode[int, string]{
-		hash:    1,
-		entries: []collisionEntry[int, string]{{key: 1, value: "one"}},
-	}}
+	corrupt := &node[int, string]{
+		entries: []entry[int, string]{{key: 1, value: "one"}},
+	}
 	return &node[int, string]{nodeMap: bitpos(fragment(1, 0)), children: []*node[int, string]{corrupt}}
 }
 
 func TestDeleteUndersizedCollisionChildPanics(t *testing.T) {
 	root := corruptSingletonCollisionRoot()
-	assertPanics(t, func() { root.delete(1, 1, 0, constantIntHasher{}) })
+	assertPanics(t, func() { _, _, _ = root.delete(1, 1, 0, constantIntHasher{}) })
 }
 
 func TestMapRange(t *testing.T) {
@@ -471,7 +580,8 @@ func TestMapConcurrentReaders(t *testing.T) {
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
+	// Concurrent readers over shared snapshot m.
+	for g := 0; g < 6; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -492,13 +602,60 @@ func TestMapConcurrentReaders(t *testing.T) {
 			}
 		}()
 	}
+	// Concurrent persistent writers and Builder forks off shared snapshot m.
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			derived := m.Set(id*10, -1).Delete(id*10+1).Set(500+id, id)
+			if derived.Len() != 200 {
+				t.Errorf("derived Len = %d, want 200", derived.Len())
+				return
+			}
+			b := m.Builder()
+			for i := id; i < 200; i += 4 {
+				b.Set(i, i+1000)
+			}
+			b.Delete(id)
+			b.Set(1000+id, id)
+			bm := b.Map()
+			if err := checkMap(bm); err != nil {
+				t.Errorf("forked builder checkMap: %v", err)
+			}
+		}(g)
+	}
 	close(start)
 	wg.Wait()
+	validateMap(t, m)
+}
+
+func TestMapDeleteMissingZeroAllocs(t *testing.T) {
+	var empty Map[int, int]
+	mSlot := NewWithHasher[uint64, int](identityUint64Hasher{}).Set(0, 1).Set(32, 2).Set(1, 3)
+	mColl := NewWithHasher[int, int](splitCollisionHasher{}).Set(1, 10).Set(2, 20)
+	mConstColl := NewWithHasher[int, int](constantIntHasher{}).Set(1, 10).Set(2, 20)
+
+	cases := []struct {
+		name string
+		fn   func()
+	}{
+		{"empty", func() { _ = empty.Delete(1) }},
+		{"vacantRootSlot", func() { _ = mSlot.Delete(2) }},
+		{"inlineKeyMismatch", func() { _ = mSlot.Delete(1 | (1 << 5)) }},
+		{"deepBranchMiss", func() { _ = mSlot.Delete(64) }},
+		{"collisionHashMismatch", func() { _ = mColl.Delete(3) }},
+		{"collisionSameHashMissing", func() { _ = mConstColl.Delete(3) }},
+	}
+
+	for _, tc := range cases {
+		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {
+			t.Fatalf("%s: Delete(missing) allocated %.1f objects, want 0", tc.name, allocs)
+		}
+	}
 }
 
 func TestMapIterationDeterministicForSameHistory(t *testing.T) {
-	// Seeding a same-bucket pair first forms a shallow collision node, so the
-	// next different-bucket insert pushes it down a branch chain.
 	buildMap := func() Map[int, int] {
 		m := NewWithHasher[int, int](collisionProneHasher{})
 		m = m.Set(0, 0)
@@ -561,78 +718,161 @@ func TestNewUsesLanguageEquality(t *testing.T) {
 	assertGet(t, m, point{2, 1}, "c")
 	n := m.Delete(point{1, 2})
 	assertLen(t, n, 1)
-	assertMissing[point, string](t, n, point{1, 2})
+	assertMissing(t, n, point{1, 2})
 	validateMap(t, m)
 	validateMap(t, n)
+
+	md := New[int, int]()
+	for i := 0; i < 24; i++ {
+		md = md.Set(i, i)
+	}
+	for i := 1000; i < 1256; i++ {
+		assertMissing(t, md, i)
+	}
+}
+
+func TestDefaultKeyCollisionPath(t *testing.T) {
+	// Exercise default-hasher (m.hasher == nil) collision lookup directly on a
+	// synthetic collision root so getDefault's collision branch is verified
+	// deterministically without needing a 2^-64 maphash collision.
+	root := newPairNode(0, entry[string, int]{key: "a", value: 1}, entry[string, int]{key: "b", value: 2})
+	m := Map[string, int]{root: root, size: 2}
+	assertGet(t, m, "a", 1)
+	assertGet(t, m, "b", 2)
+	assertMissing(t, m, "c")
+
+	b := m.Builder()
+	assertBuilderGet(t, b, "a", 1)
+	assertBuilderGet(t, b, "b", 2)
+	assertBuilderMissing(t, b, "c")
 }
 
 func TestNewNaNKeysAreInsertOnly(t *testing.T) {
-	// NaN keys mirror the builtin map anomaly: never == to anything, so they
-	// can be inserted and iterated but not looked up or deleted. A split
-	// re-places such an entry under a freshly computed hash spliced onto the
-	// shared path bits, so the map stays structurally sound for every other
-	// key; the validator is skipped because rehashing a NaN key cannot
-	// reproduce its placement.
 	nan := math.NaN()
 	m := New[float64, string]()
 	m = m.Set(nan, "a")
 	m = m.Set(nan, "b")
 
 	assertLen(t, m, 2)
-	assertMissing[float64, string](t, m, nan)
+	assertMissing(t, m, nan)
 	n := m.Delete(nan)
 	assertLen(t, n, 2)
-
-	visits := 0
-	m.Range(func(float64, string) bool {
-		visits++
-		return true
-	})
-	if visits != 2 {
-		t.Fatalf("range visits = %d, want 2", visits)
-	}
+	assertRangeVisits(t, m, 2)
 }
 
 // unstableIntHasher deterministically reproduces the default hasher's NaN
-// anomaly: key 0 is never equal to anything, itself included, and hashes
-// differently on every call, with the variation confined to bits below the
-// first diverging fragment. Every other key hashes to 0.
+// anomaly: keys 0 and -2 are never equal to anything, themselves included, and
+// hash differently across calls — both in low bits below shift and in upper
+// fragments >= shift (when a collision leaf already contains a self-equal key).
 type unstableIntHasher struct{ calls uint64 }
 
 func (h *unstableIntHasher) Hash(v int) uint64 {
-	if v != 0 {
+	switch v {
+	case 0, -2:
+		h.calls++
+		switch h.calls {
+		case 1:
+			return 0
+		case 2:
+			return 1 // differs only below shift == 5 -> spliced to 0, forming collision leaf
+		default:
+			return (h.calls - 2) << 5 // differs at fragment >= 5 on subsequent calls!
+		}
+	case -1:
 		return 0
+	default:
+		return uint64(v) << 15
 	}
-	h.calls++
-	return h.calls - 1
 }
 
-func (h *unstableIntHasher) Equal(a, b int) bool { return a != 0 && b != 0 && a == b }
+func (h *unstableIntHasher) Equal(a, b int) bool {
+	if a == 0 || b == 0 || a == -2 || b == -2 {
+		return false
+	}
+	return a == b
+}
+
+// shift60UnstableHasher places key 2 (1<<60) and irreflexive unstable key 0
+// (0 on first call) into a two-entry branch at shift == 60, so inserting key 1
+// (hash 0) splits key 0's inline slot at shift == 60 and invokes rehashForSplit
+// at shift == 65.
+type shift60UnstableHasher struct{ calls uint64 }
+
+func (h *shift60UnstableHasher) Hash(v int) uint64 {
+	if v == 2 {
+		return uint64(1) << 60
+	}
+	if v == 0 {
+		h.calls++
+		if h.calls == 1 {
+			return 0
+		}
+		return 0xdeadbeefcafebabe
+	}
+	return 0
+}
+
+func (h *shift60UnstableHasher) Equal(a, b int) bool { return a != 0 && b != 0 && a == b }
 
 func TestMapSetSplitOfUnstableHashKeyTerminates(t *testing.T) {
-	// A stored key may rehash at split time to a value that disagrees with
-	// the incoming hash only below the level where the split happens; the
-	// split must still terminate and keep both entries reachable by
-	// structure. The validator is skipped for the same reason as
-	// TestNewNaNKeysAreInsertOnly.
+	// Failure mode A & B: collision leaf [{0 (unstable)}, {-1 (stable)}] must
+	// neither orphan -1 when diverging key 1 arrives nor duplicate -1 when -1 is
+	// overwritten, even though key 0 rehashes to a different fragment >= shift.
 	m := NewWithHasher[int, string](&unstableIntHasher{})
 	m = m.Set(0, "unstable")
-	m = m.Set(1, "stable")
+	m = m.Set(-1, "colliding-initially")
+	mOver := m.Set(-1, "updated")
+	assertLen(t, mOver, 2)
+	assertGet(t, mOver, -1, "updated")
+	assertRangeVisits(t, mOver, 2)
 
-	assertLen(t, m, 2)
-	assertGet(t, m, 1, "stable")
-	assertRangeVisits(t, m, 2)
+	mDiv := m.Set(1, "diverging")
+	assertLen(t, mDiv, 3)
+	assertGet(t, mDiv, -1, "colliding-initially")
+	assertGet(t, mDiv, 1, "diverging")
+	assertRangeVisits(t, mDiv, 3)
+
+	// All-irreflexive collision leaf fallback (both 0 and -2 are irreflexive).
+	irrH := &unstableIntHasher{}
+	mAllIrr := NewWithHasher[int, string](irrH).Set(0, "u1")
+	irrH.calls = 0
+	mAllIrr = mAllIrr.Set(-2, "u2") // collision leaf [{0, "u1"}, {-2, "u2"}] at shift 5
+	mAllIrr = mAllIrr.Set(1, "diverging")
+	assertLen(t, mAllIrr, 3)
+	assertGet(t, mAllIrr, 1, "diverging")
+	assertRangeVisits(t, mAllIrr, 3)
+
+	// Unstable split at shift == 60 (rehashForSplit at shift == 65).
+	s60 := NewWithHasher[int, string](&shift60UnstableHasher{})
+	s60 = s60.Set(2, "high").Set(0, "unstable").Set(1, "stable")
+	assertLen(t, s60, 3)
+	assertGet(t, s60, 1, "stable")
+	assertGet(t, s60, 2, "high")
+	validateMap(t, s60)
 }
 
 func TestBuilderSetSplitOfUnstableHashKeyTerminates(t *testing.T) {
 	b := NewBuilderWithHasher[int, string](&unstableIntHasher{})
 	b.Set(0, "unstable")
-	b.Set(1, "stable")
+	b.Set(-1, "colliding-initially")
+	b.Set(-1, "updated")
+	b.Set(1, "diverging")
 	m := b.Map()
 
-	assertLen(t, m, 2)
-	assertGet(t, m, 1, "stable")
-	assertRangeVisits(t, m, 2)
+	assertLen(t, m, 3)
+	assertGet(t, m, -1, "updated")
+	assertGet(t, m, 1, "diverging")
+	assertRangeVisits(t, m, 3)
+
+	b60 := NewBuilderWithHasher[int, string](&shift60UnstableHasher{})
+	b60.Set(2, "high")
+	b60.Set(0, "unstable")
+	b60.Set(1, "stable")
+	m60 := b60.Map()
+	assertLen(t, m60, 3)
+	assertGet(t, m60, 1, "stable")
+	assertGet(t, m60, 2, "high")
+	validateMap(t, m60)
 }
 
 func TestNewNonComparableDynamicKeyPanics(t *testing.T) {
@@ -640,142 +880,7 @@ func TestNewNonComparableDynamicKeyPanics(t *testing.T) {
 	assertPanics(t, func() { m.Set([]int{1}, 1) })
 }
 
-func TestMapQuickAgainstBuiltin(t *testing.T) {
-	quickCheckMap(t, testIntHasher{})
-}
-
-func TestMapQuickAgainstBuiltinDefaultHasher(t *testing.T) {
-	quickCheckMap(t, defaultHasher[int]{})
-}
-
-func TestMapQuickAgainstBuiltinCollisionProne(t *testing.T) {
-	quickCheckMap(t, collisionProneHasher{})
-}
-
-func quickCheckMap(t *testing.T, hasher Hasher[int]) {
-	t.Helper()
-	prop := func(ops []uint64) bool {
-		m := NewWithHasher[int, int](hasher)
-		want := map[int]int{}
-
-		for _, op := range ops {
-			key := int((op >> 2) % 97)
-			value := int(op >> 9)
-			switch op & 3 {
-			case 0, 1:
-				m = m.Set(key, value)
-				want[key] = value
-			case 2:
-				m = m.Delete(key)
-				delete(want, key)
-			case 3:
-				got, ok := m.Get(key)
-				wantValue, wantOK := want[key]
-				if ok != wantOK || got != wantValue {
-					return false
-				}
-			}
-			if !mapsEqual(m, want) {
-				return false
-			}
-			if err := checkMap(m); err != nil {
-				return false
-			}
-		}
-		return true
-	}
-
-	if err := quick.Check(prop, &quick.Config{MaxCount: 200}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestMapQuickDerivedMutationsDoNotChangeSource(t *testing.T) {
-	quickCheckSnapshotUnchanged(t, testIntHasher{})
-}
-
-func TestMapQuickDerivedMutationsDoNotChangeSourceDefaultHasher(t *testing.T) {
-	quickCheckSnapshotUnchanged(t, defaultHasher[int]{})
-}
-
-func TestMapQuickDerivedMutationsDoNotChangeSourceCollisionProne(t *testing.T) {
-	quickCheckSnapshotUnchanged(t, collisionProneHasher{})
-}
-
-// quickCheckSnapshotUnchanged pins the structural-sharing contract: maps
-// returned by Set and Delete share structure, and no later derived mutation
-// may change the reachable contents or internal structure of any previously
-// returned map — neither the seed snapshot nor any intermediate derivation.
-func quickCheckSnapshotUnchanged(t *testing.T, hasher Hasher[int]) {
-	t.Helper()
-	type snapshot struct {
-		m    Map[int, int]
-		want map[int]int
-	}
-	prop := func(seedOps, deriveOps []uint64) bool {
-		src := NewWithHasher[int, int](hasher)
-		want := map[int]int{}
-		for _, op := range seedOps {
-			key := int((op >> 2) % 97)
-			value := int(op >> 9)
-			if op&3 == 3 {
-				src = src.Delete(key)
-				delete(want, key)
-			} else {
-				src = src.Set(key, value)
-				want[key] = value
-			}
-		}
-
-		// Derive maps from the snapshot and from earlier derivations; after
-		// each derivation every previously returned map must be unchanged.
-		snapshots := []snapshot{{m: src, want: maps.Clone(want)}}
-		for _, op := range deriveOps {
-			key := int((op >> 2) % 97)
-			value := int(op >> 9)
-			base := snapshots[len(snapshots)-1]
-			if op&1 == 0 {
-				base = snapshots[0]
-			}
-			derivedWant := maps.Clone(base.want)
-			if derivedWant == nil {
-				derivedWant = map[int]int{}
-			}
-			var derived Map[int, int]
-			if op&2 == 0 {
-				derived = base.m.Set(key, value)
-				derivedWant[key] = value
-			} else {
-				derived = base.m.Delete(key)
-				delete(derivedWant, key)
-			}
-			snapshots = append(snapshots, snapshot{m: derived, want: derivedWant})
-			for _, s := range snapshots {
-				if !mapsEqual(s.m, s.want) {
-					t.Logf("snapshot contents changed")
-					return false
-				}
-				if err := checkMap(s.m); err != nil {
-					t.Logf("snapshot structure invalid: %v", err)
-					return false
-				}
-			}
-		}
-		return true
-	}
-
-	if err := quick.Check(prop, &quick.Config{MaxCount: 200}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestNilHasherPanicsOnSet(t *testing.T) {
-	assertPanics(t, func() {
-		_ = NewWithHasher[int, int](nil).Set(1, 1)
-	})
-}
-
-func assertRangeVisits[K, V any](t *testing.T, m Map[K, V], want int) {
+func assertRangeVisits[K comparable, V any](t *testing.T, m Map[K, V], want int) {
 	t.Helper()
 	visits := 0
 	m.Range(func(K, V) bool {
@@ -787,7 +892,7 @@ func assertRangeVisits[K, V any](t *testing.T, m Map[K, V], want int) {
 	}
 }
 
-func assertLen[K, V any](t *testing.T, m Map[K, V], want int) {
+func assertLen[K comparable, V any](t *testing.T, m Map[K, V], want int) {
 	t.Helper()
 	if m.Len() != want {
 		t.Fatalf("Len() = %d, want %d", m.Len(), want)
@@ -830,12 +935,17 @@ func mapsEqual[K comparable, V comparable](m Map[K, V], want map[K]V) bool {
 	if m.Len() != len(want) {
 		return false
 	}
-	seen := map[K]V{}
+	seen := make(map[K]V, len(want))
+	dup := false
 	m.Range(func(k K, v V) bool {
+		if _, exists := seen[k]; exists {
+			dup = true
+			return false
+		}
 		seen[k] = v
 		return true
 	})
-	if len(seen) != len(want) {
+	if dup || len(seen) != len(want) {
 		return false
 	}
 	for k, wantValue := range want {
@@ -854,7 +964,7 @@ func checkMap[K comparable, V comparable](m Map[K, V]) error {
 		}
 		return nil
 	}
-	count, err := checkNode(m.root, 0, 0, m.hasher)
+	count, err := checkNode(m, m.root, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -864,37 +974,41 @@ func checkMap[K comparable, V comparable](m Map[K, V]) error {
 	return nil
 }
 
-// checkNode validates the subtree rooted at n. prefix holds the hash bits
-// implied by the path from the root: every hash stored below n must match
-// it in the low shift bits, otherwise lookups walking those fragments
-// cannot reach the entry.
-func checkNode[K comparable, V comparable](n *node[K, V], shift uint, prefix uint64, h Hasher[K]) (int, error) {
+// checkNode validates the CHAMP subtree invariants rooted at n and verifies
+// every reachable self-equal entry is retrievable from m.Get.
+func checkNode[K comparable, V comparable](m Map[K, V], n *node[K, V], shift uint, prefix uint64) (int, error) {
+	h := m.hasher
 	if n == nil {
 		return 0, fmt.Errorf("nil child")
 	}
 	prefixMask := uint64(1)<<shift - 1
 	if n.isCollision() {
-		c := n.collision
-		if n.dataMap != 0 || n.nodeMap != 0 || n.entries != nil || n.children != nil {
-			return 0, fmt.Errorf("collision node carries branch payload")
+		if n.children != nil {
+			return 0, fmt.Errorf("collision node carries non-nil children slice")
 		}
-		if len(c.entries) < 2 {
-			return 0, fmt.Errorf("collision len = %d, want >= 2", len(c.entries))
+		if len(n.entries) < 2 {
+			return 0, fmt.Errorf("collision len = %d, want >= 2", len(n.entries))
 		}
-		if c.hash&prefixMask != prefix {
+		cHash := hashKey(collisionRepresentative(n.entries, h).key, h)
+		if cHash&prefixMask != prefix {
 			return 0, fmt.Errorf("collision node stored under wrong path")
 		}
-		seen := map[K]struct{}{}
-		for _, e := range c.entries {
-			if h.Hash(e.key) != c.hash {
-				return 0, fmt.Errorf("stored hash mismatch")
+		for i, e := range n.entries {
+			if equalKeys(e.key, e.key, h) {
+				if hashKey(e.key, h) != cHash {
+					return 0, fmt.Errorf("collision entry %d hash mismatch", i)
+				}
+				if got, ok := m.Get(e.key); !ok || got != e.value {
+					return 0, fmt.Errorf("collision entry %d unreachable from Map.Get", i)
+				}
 			}
-			if _, ok := seen[e.key]; ok {
-				return 0, fmt.Errorf("duplicate collision key")
+			for j := 0; j < i; j++ {
+				if equalKeys(n.entries[j].key, e.key, h) {
+					return 0, fmt.Errorf("duplicate collision key")
+				}
 			}
-			seen[e.key] = struct{}{}
 		}
-		return len(c.entries), nil
+		return len(n.entries), nil
 	}
 
 	if n.dataMap&n.nodeMap != 0 {
@@ -903,16 +1017,17 @@ func checkNode[K comparable, V comparable](n *node[K, V], shift uint, prefix uin
 	if bits.OnesCount32(n.dataMap) != len(n.entries) {
 		return 0, fmt.Errorf("data bitmap count = %d, entries = %d", bits.OnesCount32(n.dataMap), len(n.entries))
 	}
+	if n.dataMap == 0 && n.entries != nil {
+		return 0, fmt.Errorf("dataMap == 0 carries non-nil entries slice")
+	}
 	if bits.OnesCount32(n.nodeMap) != len(n.children) {
 		return 0, fmt.Errorf("node bitmap count = %d, children = %d", bits.OnesCount32(n.nodeMap), len(n.children))
 	}
-	if n.dataMap == 0 && n.nodeMap == 0 {
-		return 0, fmt.Errorf("empty branch")
+	if n.nodeMap == 0 && n.children != nil {
+		return 0, fmt.Errorf("nodeMap == 0 carries non-nil children slice")
 	}
-	// The shift-60 fragment has only 4 hash bits, so fragments >= 16 are
-	// unreachable there.
 	if shift == 60 && (n.dataMap|n.nodeMap) >= 1<<16 {
-		return 0, fmt.Errorf("fragment beyond hash range")
+		return 0, fmt.Errorf("fragment beyond 64-bit hash range at shift 60")
 	}
 
 	count := 0
@@ -924,12 +1039,17 @@ func checkNode[K comparable, V comparable](n *node[K, V], shift uint, prefix uin
 		}
 		e := n.entries[entryIdx]
 		entryIdx++
-		hash := h.Hash(e.key)
-		if bitpos(fragment(hash, shift)) != bit {
-			return 0, fmt.Errorf("entry stored under wrong fragment")
-		}
-		if hash&prefixMask != prefix {
-			return 0, fmt.Errorf("entry stored under wrong path")
+		if equalKeys(e.key, e.key, h) {
+			hash := hashKey(e.key, h)
+			if bitpos(fragment(hash, shift)) != bit {
+				return 0, fmt.Errorf("entry stored under wrong fragment")
+			}
+			if hash&prefixMask != prefix {
+				return 0, fmt.Errorf("entry stored under wrong path")
+			}
+			if got, ok := m.Get(e.key); !ok || got != e.value {
+				return 0, fmt.Errorf("entry unreachable from Map.Get")
+			}
 		}
 		count++
 	}
@@ -942,7 +1062,7 @@ func checkNode[K comparable, V comparable](n *node[K, V], shift uint, prefix uin
 		}
 		child := n.children[childIdx]
 		childIdx++
-		childCount, err := checkNode(child, shift+fragmentBits, prefix|uint64(frag)<<shift, h)
+		childCount, err := checkNode(m, child, shift+fragmentBits, prefix|uint64(frag)<<shift)
 		if err != nil {
 			return 0, err
 		}
@@ -953,4 +1073,11 @@ func checkNode[K comparable, V comparable](n *node[K, V], shift uint, prefix uin
 	}
 
 	return count, nil
+}
+
+func (n *node[K, V]) singleton() (entry[K, V], bool) {
+	if len(n.children) == 0 && len(n.entries) == 1 {
+		return n.entries[0], true
+	}
+	return entry[K, V]{}, false
 }

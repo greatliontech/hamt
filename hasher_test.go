@@ -3,22 +3,31 @@ package hamt
 import "testing"
 
 func TestDefaultHasherLanguageEquality(t *testing.T) {
-	h := defaultHasher[string]{}
-	first := h.Hash("jane")
-	second := h.Hash("jane")
+	first := hashKey("jane", nil)
+	second := hashKey("jane", nil)
 	if first != second {
-		t.Fatal("Hash is not stable within the process")
+		t.Fatal("default hashKey is not stable within the process")
 	}
-	if !h.Equal("jane", "jane") {
-		t.Fatal(`Equal("jane", "jane") = false, want true`)
+	if !equalKeys("jane", "jane", nil) {
+		t.Fatal(`equalKeys("jane", "jane", nil) = false, want true`)
 	}
-	if h.Equal("jane", "susy") {
-		t.Fatal(`Equal("jane", "susy") = true, want false`)
+	if equalKeys("jane", "susy", nil) {
+		t.Fatal(`equalKeys("jane", "susy", nil) = true, want false`)
 	}
 }
 
-// testIntHasher is a deterministic, well-distributed hasher so test
-// failures reproduce across runs, unlike the process-seeded default.
+func TestCustomHasherDispatch(t *testing.T) {
+	h := testIntHasher{}
+	if hashKey(42, h) != h.Hash(42) {
+		t.Fatal("custom hashKey mismatch")
+	}
+	if !equalKeys(42, 42, h) || equalKeys(42, 43, h) {
+		t.Fatal("custom equalKeys mismatch")
+	}
+}
+
+// testIntHasher is a deterministic, well-distributed hasher so test failures
+// reproduce across runs.
 type testIntHasher struct{}
 
 func (testIntHasher) Hash(v int) uint64   { return mix64(uint64(v)) }
@@ -54,9 +63,9 @@ func (splitCollisionHasher) Hash(v int) uint64 {
 
 func (splitCollisionHasher) Equal(a, b int) bool { return a == b }
 
-// collisionProneHasher maps keys into seven buckets whose hashes agree on
-// the six lowest fragments, so property tests exercise full collisions,
-// collision-node splits, and multi-level branch chains together.
+// collisionProneHasher maps keys into seven buckets whose hashes agree on the
+// six lowest fragments, exercising full collisions, collision-node splits, and
+// deep branch chains together.
 type collisionProneHasher struct{}
 
 func (collisionProneHasher) Hash(v int) uint64   { return uint64(v%7) << 32 }
