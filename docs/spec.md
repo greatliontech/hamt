@@ -40,6 +40,7 @@ The map returned by `Builder.Map` obeys the same immutability, hashing, equality
 - `Equal(a, b)` is true exactly when `a` and `b` represent the same map key.
 - If `Equal(a, b)` is true, `Hash(a)` and `Hash(b)` must be equal.
 - While a key is stored in a map, `Hash(k)` must be stable across calls.
+- `Hash` and `Equal` must be safe for concurrent calls if maps sharing the `Hasher` are accessed concurrently.
 
 Violating this contract makes lookups, updates, and deletes undefined for the affected keys.
 

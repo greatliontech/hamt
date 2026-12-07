@@ -14,6 +14,10 @@ const (
 )
 
 // Builder efficiently constructs or batch-updates an immutable Map.
+//
+// A Builder is not safe for concurrent use without external synchronization.
+// Calling any method on a nil, zero-value, or invalidated Builder (including
+// shallow copies made before calling Map) panics.
 type Builder[K comparable, V any] struct {
 	state *builderState[K, V]
 }

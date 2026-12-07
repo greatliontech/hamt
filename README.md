@@ -1,5 +1,9 @@
 # hamt
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/greatliontech/hamt.svg)](https://pkg.go.dev/github.com/greatliontech/hamt)
+[![CI](https://github.com/greatliontech/hamt/actions/workflows/ci.yaml/badge.svg)](https://github.com/greatliontech/hamt/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 `hamt` is a generic persistent hash map for Go implemented as a 32-way
 Compressed Hash-Array Mapped Prefix-tree (CHAMP).
 
@@ -49,15 +53,16 @@ m := hamt.NewWithHasher[string, string](caseInsensitiveHasher{})
 ```
 
 `Hasher[K]` requires `Equal` to be an equivalence relation, equal keys to
-produce equal 64-bit hashes, and hashes to remain stable while a key is stored.
-Full 64-bit hash collisions between distinct keys are resolved in compact
-collision leaves via `Equal`.
+produce equal 64-bit hashes, hashes to remain stable while a key is stored, and
+`Hash`/`Equal` to be safe for concurrent calls when maps sharing the `Hasher`
+are accessed concurrently. Full 64-bit hash collisions between distinct keys
+are resolved in compact collision leaves via `Equal`.
 
 ### Bulk Construction and Batch Updates (`Builder`)
 
 `NewBuilder` and `NewBuilderWithHasher` build a map from scratch by mutating
 owned nodes in place before `Builder.Map` freezes and returns the immutable
-`Map` in $O(1)$ time (invalidating the builder):
+`Map` in O(1) time (invalidating the builder):
 
 ```go
 b := hamt.NewBuilder[string, int]()
@@ -136,3 +141,7 @@ runs) across map sizes (entries in map):
 | `Delete` (hit) | 251 ns (1 alloc) | 512 ns (2 allocs) | 616 ns (3 allocs) |
 | Batch 16 updates (persistent `Set`) | — | 6.83 µs (42 allocs) | 9.07 µs (58 allocs) |
 | Batch 16 updates (`Map.Builder`) | — | 5.60 µs (26 allocs) | 8.93 µs (41 allocs) |
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

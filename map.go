@@ -12,6 +12,10 @@ const (
 
 // Map is an immutable hash map implemented as a 32-way CHAMP trie.
 // The zero value of Map is an empty map keyed by language equality (==).
+//
+// A published Map is safe for concurrent readers without external
+// synchronization as long as callers do not mutate data reachable through its
+// keys or values.
 type Map[K comparable, V any] struct {
 	root   *node[K, V]
 	size   int
@@ -94,7 +98,8 @@ func (m Map[K, V]) Delete(key K) Map[K, V] {
 }
 
 // Range calls fn for each key/value pair until fn returns false or iteration
-// completes.
+// completes. Iteration order is unspecified and may differ across processes for
+// default-keyed maps.
 func (m Map[K, V]) Range(fn func(K, V) bool) {
 	if m.root == nil {
 		return

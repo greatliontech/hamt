@@ -2,7 +2,13 @@ package hamt
 
 import "hash/maphash"
 
-// Hasher hashes keys and checks them for equality.
+// Hasher defines custom key identity by hashing keys and checking them for
+// equality.
+//
+// Implementations must ensure that Equal is an equivalence relation, that equal
+// keys produce identical 64-bit hashes, and that Hash(k) remains stable while k
+// is stored in a Map or Builder. Hash and Equal must also be safe for
+// concurrent calls when Maps sharing the Hasher are accessed concurrently.
 type Hasher[K comparable] interface {
 	Hash(K) uint64
 	Equal(K, K) bool
